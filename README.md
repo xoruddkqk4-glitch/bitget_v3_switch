@@ -971,3 +971,16 @@ tail -f /home/ubuntu/bitget_v3_switch/logs/trading.log
 - **검증 결과**:
   - 로컬 정적·단위 검증: `python -m py_compile api/ls_client.py main.py` 오류 0건 통과, `pandas_market_calendars` 설치 확인(`True`), `get_us_market_close_et` 주요 날짜 검증 통과 (`2026-11-27` 블랙프라이데이 `(13, 0)`, `2026-11-28` 토요일 `None`, `2026-11-30` 정규장 `(16, 0)`, `2026-12-24` 크리스마스 이브 `(13, 0)`), `main.get_eval_window_label()` → `12:54~12:59 ET [조기폐장]` 확인
   - AWS EC2 실서버(`/var/autobot/bitget_v3_switch/`) 동기화 및 원격 검증: `api/ls_client.py`·`main.py` MD5 로컬과 일치(`55ba901c4ae6bfd6b16f24f366366861` / `e705ba216ce8f087771b60aedc952f97`), 원격 venv `py_compile` 통과, 원격 venv(`pandas_market_calendars` 미설치 환경)에서 정례 규칙 폴백으로 동일 4개 날짜 및 `12:54~12:59 ET [조기폐장]` 라벨 정상 반환 확인, `3-59/5` 크론 모드라 프로세스 재기동 불필요 및 최근 `cron.log`(`11:03:04 KST` 틱) 정상 확인
+
+
+## [2026-12-01 08:42] 업데이트 이력 (Commit ID: 7d3b7e0)
+- **수정 내용**:
+  - **구글 시트 로거(`SheetsLogger`) 종료 플러시·Outbox·원격 명령 폴링 확장 (`sheets_logger.py`, `manager/cycle_manager.py`, `main.py`)**:
+    - `sheets_logger.py`: `EXIT_FLUSH_SEC`를 `5.0s` → `15.0s`로 상향하고, `flush_outbox()` 및 전송 중 항목(`_in_flight`) 추적·복구(`_shutdown()`에서 미전송 및 전송 중 항목 outbox 보관·플러시), `_wake_evt` 즉시 기상 처리, 대시보드 원격 명령 큐 조회·적재·응답(`request_command_poll`, `pop_commands`, `ack_command`, `_ingest_pending_commands`, `_poll_commands_once`) 추가
+    - `manager/cycle_manager.py`: `_StateSyncPusher`의 종료 플러시 및 `SheetsLogger` 타임아웃을 `5.0s` → `15.0s`(`async_mode=False`)로 상향하고, `flushing` 중 전송 실패 시 무한 재시도 루프 방지, `CycleManager.flush_state_sync()` 추가
+    - `main.py`: `_flush_sheets_before_exit()` 추가 및 `--cron`, `--stage2`, `--run-once` 단발 실행 종료 직전에 시트 체결·outbox·상태 동기화(`STATE_SYNC`)를 안전하게 플러시하도록 연동
+  - **계획서 폴더(`.plan/`) 이관 및 에이전트 규칙·스킬 경로 동기화 (`AGENTS.md`, `.agents/rules/rules.md`, `.agents/skills/ask/SKILL.md`, `.agents/skills/apply/SKILL.md`, `.plan/`)**:
+    - 기존 `docs/` 및 `docs/prd/` 하위의 계획서·PRD 문서 11종을 `.plan/` 디렉터리로 이관하고, 에이전트 규칙 및 `/ask`·`/apply` 스킬의 계획서 저장/참조 경로를 `.plan/` 기준으로 동기화
+- **검증 결과**:
+  - 로컬 정적 검증: `python -m py_compile main.py manager/cycle_manager.py sheets_logger.py` 오류 0건 통과
+  - AWS EC2 실서버(`/var/autobot/bitget_v3_switch/`) 배포 및 검증: 기존 파일 백업(`backups/pre_sheets_flush_20261201.tgz`), `main.py`·`manager/cycle_manager.py`·`sheets_logger.py` SCP 업로드, MD5 로컬과 일치(`6a668d1b5aeeb83bb8744268e331f3ab` / `7f6309ff8445210f5ab2da5f89503844` / `647976bf69533fab3a451af9a4b39a6b`), 원격 `py_compile` 통과, `3-59/5` 크론 모드라 별도 프로세스 재기동 불필요 및 최근 `cron.log`(`2026-12-01 08:38:03 KST` 틱) 정상 확인
