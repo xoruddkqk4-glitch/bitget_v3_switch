@@ -12,7 +12,7 @@ description: Triggered by '/apply', '/action apply', or explicit requests to app
 ## 📌 주요 원칙 (Core Rules)
 
 1. **계획서 기반 정확한 구현 (Plan-Driven Execution)**:
-   - 가장 최근에 작성된 계획서(`implementation_plan.md` 또는 최근 질의응답에서 합의된 구현 계획)의 내용을 정확히 확인하고 순서대로 소스 코드를 수정합니다.
+   - `C:\Users\user\Desktop\trading_buddy\06비트겟자동매매-4기\week_00-bitget_v3_switch\.plan` 폴더 내에서 가장 최근에 작성된 계획서(`YYYY-MM-DD_HHmm_*.md`)의 내용을 정확히 확인하고 순서대로 소스 코드를 수정합니다.
 2. **터미널 고속 검증 준수 (Rule 2)**:
    - 코드 변경 후 브라우저나 스크린샷 검증을 띄우지 않고, 터미널 기반 정적 검증(`python -m py_compile`, `node -c` 등)을 즉시 수행합니다.
 3. **자동 커밋 금지 준수 (Rule 3 & 4)**:
@@ -23,7 +23,7 @@ description: Triggered by '/apply', '/action apply', or explicit requests to app
 ## 📋 수행 절차 (Workflow)
 
 1. **최신 계획서 확인**:
-   - 아티팩트 디렉터리의 `implementation_plan.md` 또는 직전 `/ask` 대화에서 수립된 계획 내용을 로드하여 변경 대상 파일 및 수정 항목을 파악합니다.
+   - `C:\Users\user\Desktop\trading_buddy\06비트겟자동매매-4기\week_00-bitget_v3_switch\.plan` 디렉터리의 최신 계획서 파일(또는 직전 `/ask` 대화에서 수립된 계획 내용)을 로드하여 변경 대상 파일 및 수정 항목을 파악합니다.
 2. **코드 변경 단계별 적용**:
    - `replace_file_content`, `multi_replace_file_content`, `write_to_file` 등의 도구를 사용하여 계획서에 명시된 파일들을 차례대로 정확하게 수정합니다.
 3. **터미널 정적 오류 검증**:

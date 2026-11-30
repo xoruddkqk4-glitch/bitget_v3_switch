@@ -36,7 +36,7 @@ OUTBOX_RETRY_SEC = 60            # outbox 주기적 재전송 간격
 NETWORK_DOWN_BACKOFF_SEC = 30    # 네트워크 오류 직후 이 시간 동안은 바로 outbox 로 보관
 OUTBOX_MAX_BYTES = 20 * 1024 * 1024  # outbox 파일 최대 크기(초과 시 새 항목은 보관하지 않음)
 MAX_REJECT_ATTEMPTS = 50         # 서버가 거절(인증/검증 오류)한 항목의 재시도 한도 (초과 시 .dead 파일로 이동)
-EXIT_FLUSH_SEC = 5.0             # 프로세스 종료 시 큐를 비우는 최대 대기 시간
+EXIT_FLUSH_SEC = 15.0            # 프로세스 종료 시 큐를 비우는 최대 대기 시간
 
 
 def _load_env_file(silent: bool = False) -> None:
@@ -127,13 +127,22 @@ class SheetsLogger:
         self._file_lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._seen_cmd_ids: Dict[str, float] = {}
         self._pending_state: Optional[Dict[str, Any]] = None
+        self._in_flight: Optional[Dict[str, Any]] = None
+        self._in_flight_lock = threading.Lock()
+        self._wake_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._busy = False
         self._down_until = 0.0
         self._warned_no_url = False
         self._last_sync_flush = 0.0
+        self._poll_requested_at = 0.0
+        self._last_cmd_poll = 0.0
+        self._poll_interval_sec = 0.0
         atexit.register(self._shutdown)
 
     # ------------------------------------------------------------------
@@ -152,6 +161,28 @@ class SheetsLogger:
             self._stop.clear()
             self._thread = threading.Thread(target=self._worker, name=f"SheetsLogger-{self.strategy_name}", daemon=True)
             self._thread.start()
+
+    def _ingest_pending_commands(self, body: Dict[str, Any]) -> None:
+        """서버 응답에 포함된 pending_commands 를 중복 제거 후 내부 큐에 적재."""
+        cmds = body.get("pending_commands") if isinstance(body, dict) else None
+        if not isinstance(cmds, list) or not cmds:
+            return
+        now = time.time()
+        with self._cmd_lock:
+            if len(self._seen_cmd_ids) > 300:
+                cutoff = now - 600.0
+                self._seen_cmd_ids = {k: v for k, v in self._seen_cmd_ids.items() if v >= cutoff}
+                if len(self._seen_cmd_ids) > 300:
+                    for k, _ in sorted(self._seen_cmd_ids.items(), key=lambda kv: kv[1])[:-150]:
+                        self._seen_cmd_ids.pop(k, None)
+            for cmd in cmds:
+                if not isinstance(cmd, dict):
+                    continue
+                cmd_id = str(cmd.get("cmd_id") or "").strip()
+                if not cmd_id or cmd_id in self._seen_cmd_ids:
+                    continue
+                self._seen_cmd_ids[cmd_id] = now
+                self._cmd_q.put(cmd)
 
     def _send(self, item: Dict[str, Any]) -> str:
         """
@@ -182,6 +213,10 @@ class SheetsLogger:
             self._log("시트 응답을 해석할 수 없습니다 (JSON 아님)")
             return "retry"
         if body.get("status") in ("success", "duplicate"):
+            try:
+                self._ingest_pending_commands(body)
+            except Exception as e:
+                self._log(f"명령 큐 파싱 오류 (무시): {e}")
             return "ok"
         msg = str(body.get("message") or "")
         if body.get("retryable") or body.get("code") in ("LOCK_TIMEOUT", "INTERNAL_ERROR") or "서버 처리 중 오류" in msg or "락" in msg or "잠금" in msg:
@@ -295,31 +330,71 @@ class SheetsLogger:
         if self._send(item) == "retry":
             self._down_until = time.time() + NETWORK_DOWN_BACKOFF_SEC
 
+    def _poll_commands_once(self) -> None:
+        """대시보드 원격 명령 큐 1회 비차단 조회 (조회 실패 시 outbox에 보관하지 않음)."""
+        if not self.webhook_url or time.time() < self._down_until:
+            return
+        item = {
+            "type": "POLL_COMMANDS",
+            "data": {"strategy_name": self.strategy_name},
+            "extra": {"strategy_name": self.strategy_name},
+            "attempts": 0,
+        }
+        if self._send(item) == "retry":
+            self._down_until = time.time() + NETWORK_DOWN_BACKOFF_SEC
+
+    def _maybe_poll_commands(self) -> None:
+        now = time.time()
+        if (
+            self._poll_requested_at > 0
+            and (now - self._poll_requested_at) <= 15.0
+            and self._poll_interval_sec > 0
+            and (now - self._last_cmd_poll) >= self._poll_interval_sec
+        ):
+            self._last_cmd_poll = now
+            self._poll_commands_once()
+
     def _worker(self) -> None:
         last_flush = 0.0
         while not self._stop.is_set():
+            item = None
             try:
-                item = self._q.get(timeout=1.0)
+                item = self._q.get_nowait()
             except queue.Empty:
+                item = None
+
+            if item is not None:
                 self._busy = True
+                with self._in_flight_lock:
+                    self._in_flight = item
                 try:
-                    self._send_pending_state()
-                    if time.time() - last_flush >= OUTBOX_RETRY_SEC:
-                        self._flush_outbox()
-                        last_flush = time.time()
+                    self._process(item)
+                    self._maybe_poll_commands()
                 except Exception as e:
                     self._log(f"백그라운드 전송 처리 오류: {e}")
                 finally:
+                    with self._in_flight_lock:
+                        self._in_flight = None
                     self._busy = False
+                    self._q.task_done()
                 continue
+
             self._busy = True
             try:
-                self._process(item)
+                self._send_pending_state()
+                self._maybe_poll_commands()
+                if time.time() - last_flush >= OUTBOX_RETRY_SEC:
+                    self._flush_outbox()
+                    last_flush = time.time()
             except Exception as e:
                 self._log(f"백그라운드 전송 처리 오류: {e}")
             finally:
                 self._busy = False
-                self._q.task_done()
+
+            if not self._q.empty() or self._pending_state is not None:
+                continue
+            self._wake_evt.wait(timeout=0.5)
+            self._wake_evt.clear()
 
     def _enqueue(self, item: Dict[str, Any]) -> bool:
         """비동기: 큐에 넣고 즉시 True 반환 / 동기: 즉시 전송하고 성공 여부 반환."""
@@ -333,6 +408,7 @@ class SheetsLogger:
             return self._process(item)
         self._ensure_worker()
         self._q.put(item)
+        self._wake_evt.set()
         return True
 
     def pending_count(self) -> int:
@@ -348,14 +424,32 @@ class SheetsLogger:
             time.sleep(0.05)
         return self._q.unfinished_tasks == 0 and self._pending_state is None and not self._busy
 
+    def flush_outbox(self) -> bool:
+        """outbox 파일에 남은 미전송 항목을 즉시 재전송합니다."""
+        if not self.webhook_url:
+            return False
+        if os.path.isfile(self.outbox_path):
+            try:
+                self._flush_outbox()
+            except Exception as e:
+                self._log(f"outbox 수동 플러시 실패: {e}")
+        return not os.path.isfile(self.outbox_path)
+
     def _shutdown(self) -> None:
-        """프로세스 종료 시: 큐를 최대 5초 비우고, 남은 체결은 outbox 에 보관."""
+        """프로세스 종료 시: 큐를 최대 EXIT_FLUSH_SEC(15초) 비우고, 남은/전송중 체결은 outbox 에 보관."""
         try:
+            flushed = True
             if self._thread is not None and self._thread.is_alive():
-                self.flush(EXIT_FLUSH_SEC)
+                flushed = self.flush(EXIT_FLUSH_SEC)
             self._stop.set()
-            if self._thread is not None:
-                self._thread.join(timeout=1.0)
+            self._wake_evt.set()
+            if self._thread is not None and self._thread.is_alive():
+                self._thread.join(timeout=1.5)
+            with self._in_flight_lock:
+                in_flight = self._in_flight
+                self._in_flight = None
+            if in_flight is not None:
+                self._store(in_flight)
             # 아직 못 보낸 항목은 다음 기동 때 재전송되도록 보관
             while True:
                 try:
@@ -364,6 +458,10 @@ class SheetsLogger:
                     break
                 self._store(item)
                 self._q.task_done()
+            if self._pending_state is not None:
+                self._send_pending_state()
+            if flushed and self.webhook_url and time.time() >= self._down_until and os.path.isfile(self.outbox_path):
+                self._flush_outbox()
         except Exception:
             pass
 
@@ -556,9 +654,65 @@ class SheetsLogger:
             with self._state_lock:
                 self._pending_state = item
             self._ensure_worker()
+            self._wake_evt.set()
             return True
         except Exception as e:
             self._log(f"봇 상태 전송 준비 오류 (매매 정상 지속): {e}")
+            return False
+
+    # ------------------------------------------------------------------
+    # 원격 수동 명령 수신 및 처리 응답 (대시보드 연동)
+    # ------------------------------------------------------------------
+    def request_command_poll(self, interval_sec: float = 2.0) -> None:
+        """
+        백그라운드 스레드가 지정 주기(초)로 대시보드 명령 큐를 조회하도록 갱신.
+        - 봇 메인 루프는 절대 네트워크 I/O 로 블로킹되지 않습니다.
+        """
+        if not self.webhook_url:
+            return
+        self._poll_interval_sec = max(1.0, float(interval_sec))
+        self._poll_requested_at = time.time()
+        if self.async_mode:
+            self._ensure_worker()
+        elif (time.time() - self._last_cmd_poll) >= self._poll_interval_sec:
+            self._last_cmd_poll = time.time()
+            self._poll_commands_once()
+
+    def pop_commands(self) -> List[Dict[str, Any]]:
+        """백그라운드에서 수신된 대기 명령을 비차단으로 모두 꺼냅니다."""
+        items: List[Dict[str, Any]] = []
+        while True:
+            try:
+                items.append(self._cmd_q.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    def ack_command(
+        self,
+        cmd_id: str,
+        status: str,
+        message: str = "",
+        result: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """수동 명령 처리 결과(EXECUTED / REJECTED / EXPIRED)를 서버에 비차단 보고."""
+        try:
+            data = {
+                "strategy_name": self.strategy_name,
+                "cmd_id": str(cmd_id),
+                "status": str(status).upper(),
+                "message": str(message),
+                "result": result if isinstance(result, dict) else {},
+                "timestamp": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            return self._enqueue({
+                "type": "ACK_COMMAND",
+                "data": data,
+                "extra": {"strategy_name": self.strategy_name},
+                "attempts": 0,
+            })
+        except Exception as e:
+            self._log(f"명령 ACK 전송 준비 오류: {e}")
             return False
 
     # ------------------------------------------------------------------

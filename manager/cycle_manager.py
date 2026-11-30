@@ -65,13 +65,13 @@ class _StateSyncPusher:
         self._flush_evt = threading.Event()
         self._sheet_logger = None
         self._disabled = False
-        atexit.register(self.flush, 5.0)   # 종료 직전 대기 중인 스냅샷 전송 시도
+        atexit.register(self.flush, 15.0)   # 종료 직전 대기 중인 스냅샷 전송 시도
 
     def _get_sheet_logger(self):
         if self._sheet_logger is None and not self._disabled:
             try:
                 SheetsLogger = _import_sheets_logger()
-                lg = SheetsLogger(strategy_name="v3-switch", exchange="Bitget", timeout=5, silent=True)
+                lg = SheetsLogger(strategy_name="v3-switch", exchange="Bitget", timeout=15, silent=True, async_mode=False)
                 if not lg.webhook_url or not lg.auth_token:
                     self._disabled = True
                     logger.warning("[CycleManager] GSHEET_WEBHOOK_URL/GSHEET_AUTH_TOKEN 미설정: 상태 동기화(STATE_SYNC)를 건너뜁니다.")
@@ -98,7 +98,7 @@ class _StateSyncPusher:
         except Exception as e:
             logger.warning(f"[CycleManager] 상태 스냅샷 큐 등록 실패(무시): {e}")
 
-    def flush(self, timeout: float = 5.0):
+    def flush(self, timeout: float = 15.0):
         t = self._thread
         if t is None:
             return
@@ -134,14 +134,20 @@ class _StateSyncPusher:
                     logger.warning(f"[CycleManager] 상태 스냅샷 전송 예외(무시): {e}")
                 with self._lock:
                     self._last_sent = time.time()
+                    flushing = self._flush_evt.is_set()
                     if ok:
                         self._last_body = body
                         self._fails = 0
                     elif self._disabled:
                         self._pending, self._pending_body = None, None
                     else:
+                        logger.warning("[CycleManager] 상태 스냅샷 전송 실패 (재시도 예정)")
                         self._fails += 1
-                        if self._fails < self.MAX_FAILS and self._pending is None:
+                        if flushing:
+                            if self._pending is None:
+                                self._thread = None
+                                return
+                        elif self._fails < self.MAX_FAILS and self._pending is None:
                             self._pending, self._pending_body = snap, body   # 같은 스냅샷 재시도
                         else:
                             self._fails = 0
@@ -192,6 +198,14 @@ class CycleManager:
             _get_state_pusher().push(self._build_sync_snapshot(state))
         except Exception as e:
             logger.warning(f"[CycleManager] 상태 동기화 등록 실패(무시): {e}")
+
+    def flush_state_sync(self, timeout: float = 15.0):
+        """대기 중인 상태 스냅샷 전송 완료를 최대 timeout초 대기합니다."""
+        try:
+            if _state_pusher is not None:
+                _state_pusher.flush(timeout)
+        except Exception as e:
+            logger.warning(f"[CycleManager] 상태 동기화 플러시 실패(무시): {e}")
     def _get_kst_time_str(self) -> str:
         """현재 한국 시간(KST) 문자열을 반환합니다."""
         return datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")

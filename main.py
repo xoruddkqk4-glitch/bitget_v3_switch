@@ -856,6 +856,20 @@ def run_test_order(side_key: str) -> int:
     return 0
 
 
+def _flush_sheets_before_exit(timeout: float = 15.0):
+    """단발 실행(--cron/--stage2/--run-once) 종료 직전 시트 체결/outbox/상태 동기화를 안전하게 비웁니다."""
+    try:
+        from utils.excel_logger import sheet_logger as gs_sheet_logger
+        gs_sheet_logger.flush(timeout=timeout)
+        gs_sheet_logger.flush_outbox()
+    except Exception as e:
+        logger.warning(f"[Main] 시트 체결 플러시 경고(무시): {e}")
+    try:
+        cycle_manager.flush_state_sync(timeout=timeout)
+    except Exception as e:
+        logger.warning(f"[Main] 상태 동기화 플러시 경고(무시): {e}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Bitget V3 Switch 2단계 스마트 트레일링 자동매매 파이프라인")
     parser.add_argument("--run-once", action="store_true", help="일봉 마감 파이프라인을 1회 즉시 실행하고 종료합니다.")
@@ -894,10 +908,12 @@ def main():
     elif args.cron:
         logger.info("[Main] --cron 모드로 5분 주기 틱을 실행합니다.")
         success = run_cron_tick()
+        _flush_sheets_before_exit()
         sys.exit(0 if success else 1)
     elif args.stage2:
         logger.info("[Main] --stage2 모드로 2단계 트레일링 감시를 즉시 실행합니다.")
         success = run_stage2_pipeline()
+        _flush_sheets_before_exit()
         sys.exit(0 if success else 1)
     elif args.loop:
         logger.info("[Main] --loop 5분 상시 백그라운드 스케줄러 구동을 시작합니다.")
@@ -909,6 +925,7 @@ def main():
     else:
         logger.info("[Main] --run-once 단일 일봉 실행 모드로 파이프라인을 시작합니다.")
         success = run_pipeline(force=args.force)
+        _flush_sheets_before_exit()
         sys.exit(0 if success else 1)
 
 
