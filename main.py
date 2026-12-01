@@ -42,6 +42,8 @@ from config import (
     MIN_ORDER_USD,
     ALERT_COOLDOWN_SEC,
     STAGE1_PARTIAL_EXIT_PCT,
+    STAGE2_EXIT_MODE,
+    STAGE2_ATR_PERIOD,
     HYBRID_TRAILING_MIN_PNL_PCT,
     DRAWDOWN_THRESHOLD,
     REBOUND_THRESHOLD,
@@ -330,6 +332,9 @@ def build_daily_indicators_snapshot(indicators: Dict[str, Any]) -> Dict[str, Any
         "prev_sma60": _num(indicators.get('sma60_prev')),
         "has_sma60": sma60 is not None and sma60 > 0,
         "is_sma60_rising": rising,
+        "atr14": _num(indicators.get('atr')),
+        "atr14_pct": _num(float(indicators.get('atr_pct', 0.0) or 0.0) * 100.0, 2),
+        "stage2_exit_mode": STAGE2_EXIT_MODE,
         "high40": _num(indicators.get('high40')),
         "low40": _num(indicators.get('low40')),
         "dd_from_high_pct": _num(dd * 100.0, 2),
@@ -655,7 +660,7 @@ def run_pipeline(force: bool = False) -> bool:
             f"• <b>일봉 변동률:</b> {change_icon} <b>전일비 {daily_change:+.2f}%</b> / 캔들 {candle_change:+.2f}% (종가 ${eval_close:,.2f}){candle_basis}\n"
             f"{format_open_audit_line(open_audit)}"
             f"• <b>실시간 현재가:</b> {price_line}\n"
-            f"• <b>이평선:</b> SMA5 ${indicators['sma5']:,.2f} / SMA60 ${indicators['sma60']:,.2f} ({trend_text})\n"
+            f"• <b>이평선:</b> SMA5 ${indicators['sma5']:,.2f} / SMA60 ${indicators['sma60']:,.2f} ({trend_text}) | ATR{STAGE2_ATR_PERIOD} ${indicators.get('atr', 0.0):,.2f}\n"
             f"• <b>계좌:</b> ${total_balance:,.2f} (가용: ${free_margin:,.2f})\n"
             f"• <b>평가손익:</b> {pos_summary_a} / {pos_summary_b}\n"
             f"• <b>1.0 Unit:</b> {unit_line}\n\n"

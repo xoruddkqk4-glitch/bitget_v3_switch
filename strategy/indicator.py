@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional
 import pandas as pd
-from config import SMA_4H_PERIOD, TIMEFRAME_4H
+from config import SMA_4H_PERIOD, TIMEFRAME_4H, STAGE2_ATR_PERIOD
 from utils.logger import logger
 
 KST = timezone(timedelta(hours=9))
@@ -60,9 +60,20 @@ class IndicatorCalculator:
             high_series.iloc[-1] = max(float(high_series.iloc[-1]), float(live_price))
             low_series.iloc[-1] = min(float(low_series.iloc[-1]), float(live_price))
 
-        # 이동평균선 산출
+        # 이동평균선 및 일봉 ATR 산출
         sma5_series = close_series.rolling(window=5).mean()
         sma60_series = close_series.rolling(window=60).mean()
+        prev_close_series = close_series.shift(1)
+        tr_series = pd.concat(
+            [
+                (high_series - low_series),
+                (high_series - prev_close_series).abs(),
+                (low_series - prev_close_series).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        atr_period = max(1, int(STAGE2_ATR_PERIOD))
+        atr_series = tr_series.rolling(window=atr_period, min_periods=1).mean()
 
         # 미국 현물: 판정 봉 = 장마감 직전 당일 봉 (iloc[-1]), 비교 기준 = 전일 완성봉 (iloc[-2])
         # Bitget: 판정 봉 = 방금 09:00 KST 마감된 전일 완성봉 (iloc[-2]), 비교 기준 = 전전일 완성봉 (iloc[-3])
@@ -76,10 +87,13 @@ class IndicatorCalculator:
         eval_open = float(df['open'].iloc[eval_idx])
         prev_eval_close = float(close_series.iloc[eval_idx - 1])
 
-        # 판정 봉 기준 이동평균선
+        # 판정 봉 기준 이동평균선 및 일봉 ATR
         sma5_eval = float(sma5_series.iloc[eval_idx])
         sma60_eval = float(sma60_series.iloc[eval_idx])
         sma60_prev_eval = float(sma60_series.iloc[eval_idx - 1])
+        atr_raw = atr_series.iloc[eval_idx]
+        atr_eval = float(atr_raw) if pd.notna(atr_raw) else 0.0
+        atr_pct_eval = (atr_eval / eval_close) if eval_close > 0 else 0.0
 
         # 60일선 상승 여부 (전일 마감 기준)
         is_sma60_rising = sma60_eval > sma60_prev_eval
@@ -119,6 +133,8 @@ class IndicatorCalculator:
             'sma60': sma60_eval,
             'sma60_prev': sma60_prev_eval,
             'is_sma60_rising': is_sma60_rising,
+            'atr': atr_eval,
+            'atr_pct': atr_pct_eval,
             'candle_change': candle_change,
             'daily_change': daily_change,
             'effective_peak': effective_peak,
@@ -133,15 +149,47 @@ class IndicatorCalculator:
         logger.info(
             f"[Indicators] {candle_label}({eval_candle_date}): 종가 ${eval_close:,.2f}, 캔들등락: {candle_change*100:+.2f}%, 전일비: {daily_change*100:+.2f}% | "
             f"실시간가: ${current_close:,.2f} | SMA5: ${sma5_eval:,.2f}, SMA60: ${sma60_eval:,.2f} "
-            f"({'상승중' if is_sma60_rising else '하락중'}), 낙폭률: {drawdown_rate*100:+.2f}%, 반등폭: {rebound_rate*100:+.2f}%"
+            f"({'상승중' if is_sma60_rising else '하락중'}), ATR{atr_period}: ${atr_eval:,.2f}({atr_pct_eval*100:.2f}%), "
+            f"낙폭률: {drawdown_rate*100:+.2f}%, 반등폭: {rebound_rate*100:+.2f}%"
         )
         return indicators
+
+    @staticmethod
+    def get_extremes_since(
+        df_intraday: pd.DataFrame,
+        since_ts: int = 0,
+        current_price: float = 0.0
+    ):
+        """
+        2단계 트레일링 활성화 시각(since_ts, ms) 이후 시작된 인트라데이 캔들의 (최고가, 최저가)를 반환합니다.
+        - 돌입 직후 같은 1시간봉의 '돌입 이전 고가/저가'가 섞이지 않도록 candle timestamp >= since_ts 인 봉만 포함합니다.
+        - 해당 조건의 봉이 아직 없으면 (current_price, current_price)를 반환합니다.
+        """
+        high_val = float(current_price or 0.0)
+        low_val = float(current_price or 0.0)
+        if df_intraday is None or df_intraday.empty:
+            return high_val, low_val
+        if since_ts > 0 and 'timestamp' in df_intraday.columns:
+            mask = df_intraday['timestamp'].astype('int64') >= int(since_ts)
+            sub = df_intraday.loc[mask]
+            if not sub.empty:
+                if 'high' in sub.columns:
+                    h_max = float(sub['high'].astype(float).max())
+                    high_val = max(high_val, h_max) if high_val > 0 else h_max
+                if 'low' in sub.columns:
+                    sub_lows = sub['low'].astype(float)
+                    sub_lows = sub_lows[sub_lows > 0]
+                    if not sub_lows.empty:
+                        l_min = float(sub_lows.min())
+                        low_val = min(low_val, l_min) if low_val > 0 else l_min
+        return high_val, low_val
 
     @staticmethod
     def calculate_4h(
         df_4h: pd.DataFrame,
         now_ms: Optional[int] = None,
-        timeframe: str = TIMEFRAME_4H
+        timeframe: str = TIMEFRAME_4H,
+        since_ts: int = 0
     ) -> Dict[str, Any]:
         """
         2단계 트레일링용 인트라데이(기본 1시간봉 1h, 또는 4h) OHLCV 데이터를 분석하여 매도 판단 지표를 반환합니다.
@@ -192,9 +240,12 @@ class IndicatorCalculator:
             is_closed_below_sma5_4h = False
             is_closed_above_sma5_4h = False
 
+        high_since, low_since = IndicatorCalculator.get_extremes_since(df_4h, since_ts=since_ts, current_price=current_price)
         indicators_4h = {
             'timeframe': str(timeframe or TIMEFRAME_4H).lower(),
             'current_price': current_price,
+            'high_since_activated': high_since,
+            'low_since_activated': low_since,
             'sma5_4h': sma5_4h,
             'prev_close': prev_close,
             'is_below_sma5_4h': is_below_sma5_4h,

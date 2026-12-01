@@ -31,7 +31,7 @@ KST = timezone(timedelta(hours=9))
 # ---------------------------------------------------------------------
 _SYNC_FIELDS = (
     "total_qty", "avg_price", "executed_units", "dummy_count", "dummy_history", "cycle_id",
-    "trailing_mode", "trailing_base_price", "trailing_target_price",
+    "trailing_mode", "trailing_base_price", "trailing_target_price", "trailing_extreme", "trailing_atr",
     "cumulative_realized_pnl", "last_action", "last_action_date",
 )
 
@@ -223,6 +223,8 @@ class CycleManager:
             "trailing_mode": False,
             "trailing_base_price": 0.0,
             "trailing_target_price": 0.0,
+            "trailing_extreme": 0.0,
+            "trailing_atr": 0.0,
             "trailing_reason": "",
             "trailing_triggered_at": None,
             "trailing_activated_ts": 0,
@@ -260,6 +262,8 @@ class CycleManager:
                         data[strat].setdefault("trailing_mode", False)
                         data[strat].setdefault("trailing_base_price", 0.0)
                         data[strat].setdefault("trailing_target_price", 0.0)
+                        data[strat].setdefault("trailing_extreme", 0.0)
+                        data[strat].setdefault("trailing_atr", 0.0)
                         data[strat].setdefault("trailing_reason", "")
                         data[strat].setdefault("trailing_triggered_at", None)
                         data[strat].setdefault("trailing_activated_ts", 0)
@@ -453,6 +457,8 @@ class CycleManager:
         s["trailing_mode"] = False
         s["trailing_base_price"] = 0.0
         s["trailing_target_price"] = 0.0
+        s["trailing_extreme"] = 0.0
+        s["trailing_atr"] = 0.0
         s["trailing_reason"] = ""
         s["trailing_triggered_at"] = None
         s["trailing_activated_ts"] = 0
@@ -491,20 +497,25 @@ class CycleManager:
         target_price: float,
         base_price: float,
         reason: str,
-        date_str: str
+        date_str: str,
+        initial_extreme: float = 0.0,
+        trailing_atr: float = 0.0
     ):
-        """1차 목표가 달성 후 2단계 4H 5MA 감시 모드를 활성화합니다."""
+        """1차 목표가 달성 후 2단계 트레일링 감시 모드를 활성화합니다."""
         s = self.state[strategy_name]
         s["trailing_mode"] = True
         s["trailing_target_price"] = target_price
         s["trailing_base_price"] = base_price
+        s["trailing_extreme"] = float(initial_extreme or 0.0)
+        s["trailing_atr"] = float(trailing_atr or 0.0)
         s["trailing_reason"] = reason
         s["trailing_triggered_at"] = date_str
-        s["trailing_activated_ts"] = int(time.time() * 1000)   # 4H 완성봉 판정 기준 시각(ms)
+        s["trailing_activated_ts"] = int(time.time() * 1000)   # 2단계 돌입 기준 시각(ms)
         self._save_state(self.state)
         logger.info(
             f"[CycleManager] [{strategy_name}] 2단계 트레일링 감시 활성화: "
-            f"1차목표가=${target_price:,.2f}, 최소보존선=${base_price:,.2f} ({reason})"
+            f"1차목표가=${target_price:,.2f}, 최소보존선=${base_price:,.2f}, "
+            f"초기극값=${s['trailing_extreme']:,.2f}, ATR=${s['trailing_atr']:,.2f} ({reason})"
         )
 
     def clear_trailing_mode(self, strategy_name: str):
@@ -513,11 +524,56 @@ class CycleManager:
         s["trailing_mode"] = False
         s["trailing_base_price"] = 0.0
         s["trailing_target_price"] = 0.0
+        s["trailing_extreme"] = 0.0
+        s["trailing_atr"] = 0.0
         s["trailing_reason"] = ""
         s["trailing_triggered_at"] = None
         s["trailing_activated_ts"] = 0
         self._save_state(self.state)
         logger.info(f"[CycleManager] [{strategy_name}] 2단계 트레일링 감시 해제")
+
+    def update_trailing_extreme(self, strategy_name: str, candidate_price: float) -> Tuple[bool, float, float]:
+        """
+        2단계 트레일링 중 최고가(롱) 또는 최저가(숏)를 유리한 방향으로만 갱신합니다.
+        변화가 있을 때만 state.json 저장 및 STATE_SYNC 전송을 수행합니다.
+        Returns: (갱신 여부, 기존 극값, 적용 후 극값)
+        """
+        s = self.state[strategy_name]
+        old_ext = float(s.get("trailing_extreme", 0.0) or 0.0)
+        if not s.get("trailing_mode", False) or candidate_price <= 0:
+            return False, old_ext, old_ext
+
+        if strategy_name == "strategy_A":
+            improved = old_ext <= 0 or candidate_price > old_ext
+        else:
+            improved = old_ext <= 0 or candidate_price < old_ext
+        if not improved:
+            return False, old_ext, old_ext
+
+        s["trailing_extreme"] = float(candidate_price)
+        self._save_state(self.state)
+        ext_label = "최고가" if strategy_name == "strategy_A" else "최저가"
+        logger.info(
+            f"[CycleManager] [{strategy_name}] 2단계 트레일링 {ext_label} 갱신: "
+            f"${old_ext:,.2f} → ${candidate_price:,.2f}"
+        )
+        return True, old_ext, float(candidate_price)
+
+    def update_trailing_atr(self, strategy_name: str, new_atr: float) -> bool:
+        """일봉 재평가 시 트레일링 중인 전략의 환산 일봉 ATR을 최신화합니다."""
+        s = self.state[strategy_name]
+        if not s.get("trailing_mode", False) or new_atr <= 0:
+            return False
+        old_atr = float(s.get("trailing_atr", 0.0) or 0.0)
+        if abs(old_atr - float(new_atr)) <= 1e-6:
+            return False
+        s["trailing_atr"] = float(new_atr)
+        self._save_state(self.state)
+        logger.info(
+            f"[CycleManager] [{strategy_name}] 2단계 트레일링 일봉 ATR 갱신: "
+            f"${old_atr:,.2f} → ${new_atr:,.2f}"
+        )
+        return True
 
     def ratchet_trailing_base(
         self,

@@ -16,6 +16,11 @@ from config import (
     LONG_EXIT_FALLING_SMA_DEEP,
     BREAKEVEN_GUARD_ENABLED,
     BREAKEVEN_GUARD_MIN_PCT,
+    STAGE2_EXIT_MODE,
+    STAGE2_ATR_MULTIPLIER,
+    STAGE2_ATR_MIN_PCT,
+    STAGE2_ATR_MAX_PCT,
+    STAGE2_FALLBACK_TRAIL_PCT,
     STAGE2_SIGNAL_MODE,
     STAGE2_MA_BUFFER_PCT,
     TIMEFRAME_4H,
@@ -89,6 +94,7 @@ class StrategyALong(BaseStrategy):
         is_sma60_rising = indicators.get('is_sma60_rising', False)
         drawdown_rate = indicators.get('drawdown_rate', 0.0)
         tf_tag = str(TIMEFRAME_4H).upper()
+        stage2_label = "2단계 ATR 트레일링 감시 돌입" if STAGE2_EXIT_MODE == "atr_trailing" else f"2단계 {tf_tag} 5MA 감시 돌입"
 
         if is_sma60_rising:
             target_price = sma5 * LONG_EXIT_RISING_SMA
@@ -102,7 +108,7 @@ class StrategyALong(BaseStrategy):
                 )
                 return is_met, action, reason, target_price
             action = "ENTER_STAGE2" if is_met else "NONE"
-            reason = f"60일선 상승 중: 일봉 SMA5*1.02 목표가(${target_price:,.2f}) 도달 (2단계 {tf_tag} 5MA 감시 돌입)"
+            reason = f"60일선 상승 중: 일봉 SMA5*1.02 목표가(${target_price:,.2f}) 도달 ({stage2_label})"
             return is_met, action, reason, target_price
         else:
             if drawdown_rate > DRAWDOWN_THRESHOLD:
@@ -130,7 +136,7 @@ class StrategyALong(BaseStrategy):
                     action = "ENTER_STAGE2"
                     reason = (
                         f"60일선 하락장 & 완만한 하락({drawdown_rate*100:.1f}% > -30%): 현재가 ≥ SMA5*0.99 목표가(${target_price:,.2f}) 회복 "
-                        f"& 고수익 달성({current_pnl_pct:+.2f}% >= +{HYBRID_TRAILING_MIN_PNL_PCT:.1f}%) → 2단계 {tf_tag} 5MA 감시 돌입"
+                        f"& 고수익 달성({current_pnl_pct:+.2f}% >= +{HYBRID_TRAILING_MIN_PNL_PCT:.1f}%) → {stage2_label}"
                     )
                     return True, action, reason, target_price
 
@@ -174,20 +180,68 @@ class StrategyALong(BaseStrategy):
         buffer_pct: float = 0.002,
         trailing_activated_ts: int = 0,
         signal_mode: str = STAGE2_SIGNAL_MODE,
-        ma_buffer_pct: float = STAGE2_MA_BUFFER_PCT
+        ma_buffer_pct: float = STAGE2_MA_BUFFER_PCT,
+        exit_mode: str = STAGE2_EXIT_MODE,
+        trailing_extreme: float = 0.0,
+        trailing_atr: float = 0.0,
+        atr_multiplier: float = STAGE2_ATR_MULTIPLIER,
+        atr_min_pct: float = STAGE2_ATR_MIN_PCT,
+        atr_max_pct: float = STAGE2_ATR_MAX_PCT,
+        fallback_trail_pct: float = STAGE2_FALLBACK_TRAIL_PCT
     ) -> Tuple[bool, str]:
         """
         롱 2단계 트레일링 매도 평가 (5분 주기 감시):
-        1) 최소 이익 보존선 하회 (실시간가, 매 5분): current_price <= trailing_base_price * (1.0 - buffer_pct)
-        2) 1시간봉(또는 설정 타임프레임) 5MA 하향 이탈 (이격 버퍼 ma_buffer_pct 적용으로 낮/주말 수평 횡보 노이즈 방어):
-           - closed_candle(기본): 트레일링 돌입 이후 마감된 완성봉 종가 < 완성봉 SMA5 * (1.0 - ma_buffer_pct)
-           - realtime: current_price < 진행 중 캔들 포함 SMA5 * (1.0 - ma_buffer_pct)
+        - atr_trailing(기본):
+          effective_stop = max(최소 이익 보존선, 2단계 최고가 - clamp(일봉 ATR × 배수, 최고가×min_pct, 최고가×max_pct))
+          current_price <= effective_stop 시 즉시 청산
+        - ma_cross(롤백용):
+          1) 최소 이익 보존선 하회 (실시간가)
+          2) 1시간봉(또는 설정 타임프레임) 5MA 하향 이탈
         """
+        preservation_floor = trailing_base_price * (1.0 - buffer_pct) if trailing_base_price > 0 else 0.0
+        mode_norm = str(exit_mode or STAGE2_EXIT_MODE).strip().lower()
+
+        if mode_norm == "atr_trailing":
+            eff_extreme = max(float(trailing_extreme or 0.0), float(current_price or 0.0))
+            if trailing_atr and trailing_atr > 0 and eff_extreme > 0:
+                raw_dist = float(trailing_atr) * float(atr_multiplier)
+                min_dist = eff_extreme * float(atr_min_pct)
+                max_dist = eff_extreme * float(atr_max_pct)
+                eff_dist = min(max(raw_dist, min_dist), max_dist)
+                dist_pct = (eff_dist / eff_extreme) * 100.0
+                if raw_dist > max_dist:
+                    dist_note = f"ATR×{atr_multiplier:g} 상한클램프 {dist_pct:.1f}%"
+                elif raw_dist < min_dist:
+                    dist_note = f"ATR×{atr_multiplier:g} 하한클램프 {dist_pct:.1f}%"
+                else:
+                    dist_note = f"ATR×{atr_multiplier:g}={dist_pct:.1f}%"
+            else:
+                eff_dist = eff_extreme * float(fallback_trail_pct)
+                dist_pct = float(fallback_trail_pct) * 100.0
+                dist_note = f"폴백 {dist_pct:.1f}%"
+
+            atr_stop = max(0.0, eff_extreme - eff_dist) if eff_extreme > 0 else 0.0
+            effective_stop = max(preservation_floor, atr_stop)
+            if effective_stop > 0 and current_price <= effective_stop:
+                if atr_stop > preservation_floor:
+                    return True, (
+                        f"ATR 고점 트레일링 스톱(${atr_stop:,.2f}) 하회 "
+                        f"(현재가 ${current_price:,.2f} | 최고가 ${eff_extreme:,.2f} - ${eff_dist:,.2f}[{dist_note}], "
+                        f"보존선 ${preservation_floor:,.2f})"
+                    )
+                return True, (
+                    f"최소 이익 보존선(${preservation_floor:,.2f}) 하회 발생 "
+                    f"(보존선 방어 청산 | 현재가 ${current_price:,.2f}, 최고가 ${eff_extreme:,.2f}, ATR선 ${atr_stop:,.2f})"
+                )
+            return False, (
+                f"추세 유지 중 [ATR트레일링] (현재가: ${current_price:,.2f}, 최고가: ${eff_extreme:,.2f}, "
+                f"유효청산선: ${effective_stop:,.2f} [ATR선 ${atr_stop:,.2f}({dist_note}) / 보존선 ${preservation_floor:,.2f}])"
+            )
+
         tf_raw = str(indicators_4h.get('timeframe') or TIMEFRAME_4H).lower()
         tf_tag = tf_raw.upper()
         tf_kr = f"{tf_raw[:-1]}시간봉" if tf_raw.endswith("h") else tf_tag
 
-        preservation_floor = trailing_base_price * (1.0 - buffer_pct) if trailing_base_price > 0 else 0.0
         if preservation_floor > 0 and current_price <= preservation_floor:
             return True, f"최소 이익 보존선(${preservation_floor:,.2f}) 하회 발생 (익절 방어 청산)"
 

@@ -10,6 +10,8 @@ from datetime import datetime, timezone, timedelta
 import pandas as pd
 from config import (
     UNIT_DIVISOR, MAX_EXECUTED_UNITS, MARGIN_SAFETY_RATIO, LEVERAGE, STAGE2_SIGNAL_MODE,
+    STAGE2_EXIT_MODE, STAGE2_ATR_PERIOD, STAGE2_ATR_MULTIPLIER,
+    STAGE2_ATR_MIN_PCT, STAGE2_ATR_MAX_PCT, STAGE2_FALLBACK_TRAIL_PCT,
     TIMEFRAME_4H, PRESERVATION_BUFFER_PCT, STAGE2_MA_BUFFER_PCT,
     STAGE1_PARTIAL_EXIT_PCT, STAGE1_PARTIAL_EXIT_RATIO,
     MIN_ORDER_USD, PARTIAL_FILL_RATIO, ALERT_COOLDOWN_SEC
@@ -112,6 +114,25 @@ class Trader:
         if price <= 0 or signal_px <= 0 or exec_px <= 0:
             return price
         return price * (exec_px / signal_px)
+
+    @staticmethod
+    def _stage2_short_tag() -> str:
+        """텔레그램/로그 표시용 2단계 추세 감시 방식 짧은 라벨"""
+        if STAGE2_EXIT_MODE == "atr_trailing":
+            return "ATR 트레일링"
+        return f"{str(TIMEFRAME_4H).upper()} 5MA"
+
+    @staticmethod
+    def _stage2_rule_label(strategy_name: str, base_price: float) -> str:
+        """텔레그램 1단계 알림용 2단계 매도 기준 상세 설명"""
+        if STAGE2_EXIT_MODE == "atr_trailing":
+            ext_word = "최고가" if SIDE_CFG[strategy_name]["direction"] > 0 else "최저가"
+            return (
+                f"ATR 트레일링({ext_word} 대비 일봉 ATR{STAGE2_ATR_PERIOD}×{STAGE2_ATR_MULTIPLIER:g}, "
+                f"{STAGE2_ATR_MIN_PCT*100:g}~{STAGE2_ATR_MAX_PCT*100:g}%) 또는 최저보존선(${base_price:,.2f}) 이탈 시 잔량 청산"
+            )
+        tf_tag = str(TIMEFRAME_4H).upper()
+        return f"{tf_tag} 5MA(이격 {STAGE2_MA_BUFFER_PCT*100:g}%) 이탈 또는 최저보존선(${base_price:,.2f}) 이탈 시 잔량 청산"
 
     def _refresh_balance(self) -> Tuple[float, float]:
         """총 평가 잔고/가용 잔고를 조회해 캐시합니다. (실전 실패 시 예외 전파)"""
@@ -282,8 +303,10 @@ class Trader:
             cycle_info=state,
             pnl_price=exec_price
         )
-        # 2단계 보존선은 Bitget 선물가로 감시하므로 현물 기준 목표가를 Bitget 가격 단위로 환산해 저장
+        # 2단계 보존선 및 일봉 ATR은 Bitget 선물가로 감시하므로 현물 기준 값을 Bitget 가격 단위로 환산해 저장
         base_price = self._to_exec_scale(target_price, current_price, exec_price)
+        raw_atr = float(indicators.get('atr', 0.0) or 0.0)
+        atr_exec = self._to_exec_scale(raw_atr, current_price, exec_price)
 
         total_qty = float(state.get('total_qty', 0.0))
         executed_units = int(state.get('executed_units', 0))
@@ -302,12 +325,13 @@ class Trader:
         elif action == "IMMEDIATE_EXIT":
             self.last_eval[strategy_name]["exit_reason"] = f"목표가 도달 → 즉시 전량 청산 ({exit_reason})"
 
-        # 2단계 트레일링 진행 중: 재돌입/즉시청산 없이 보존선을 유리한 방향으로만 갱신 (래칫)
+        # 2단계 트레일링 진행 중: 재돌입/즉시청산 없이 보존선을 유리한 방향으로만 갱신 (래칫) 및 일봉 ATR 최신화
         if state.get("trailing_mode", False):
             self._handle_trailing_ratchet(
                 strategy_name, exit_met, action, exit_reason, target_price, date_str, execution_logs,
                 current_price=current_price,
-                base_price=base_price
+                base_price=base_price,
+                atr_exec=atr_exec
             )
             return False
 
@@ -368,12 +392,13 @@ class Trader:
         if action == "ENTER_STAGE2":
             # 1단계 목표가 달성:
             # 1) 보유 포지션의 50%(STAGE1_PARTIAL_EXIT_RATIO)를 매도 시점 현재가에 즉시 시장가 선(先)익절
-            # 2) 남은 50% 물량은 2단계 4H 5MA 감시 모드로 전환하며, 최저보존선은 1차 목표가의 Bitget 환산가(base_price)로 설정
+            # 2) 남은 50% 물량은 2단계 트레일링 감시 모드로 전환하며, 최저보존선은 1차 목표가의 Bitget 환산가(base_price)로 설정
             return self._execute_stage1_partial_and_enter_stage2(
                 strategy_name=strategy_name,
                 current_price=exec_price,
                 target_price=target_price,
                 base_price=base_price,
+                atr_exec=atr_exec,
                 exit_reason=exit_reason,
                 date_str=date_str,
                 execution_logs=execution_logs
@@ -411,7 +436,8 @@ class Trader:
         exit_reason: str,
         date_str: str,
         execution_logs: List[str],
-        base_price: float = 0.0
+        base_price: float = 0.0,
+        atr_exec: float = 0.0
     ) -> bool:
         """
         1단계 익절 조건(ENTER_STAGE2) 통과 시:
@@ -477,7 +503,9 @@ class Trader:
                 target_price=target_price,
                 base_price=effective_base,
                 reason=exit_reason,
-                date_str=date_str
+                date_str=date_str,
+                initial_extreme=current_price,
+                trailing_atr=atr_exec
             )
             self.last_eval[strategy_name]["stage1_entered_today"] = True
             self.last_eval[strategy_name]["trailing_base_price"] = effective_base
@@ -540,12 +568,20 @@ class Trader:
             return True
 
         # 3) 잔여 물량(remain_pct_str)에 대해 2단계 트레일링 활성화 (최저보존선 = 1차 목표 매도가 target_price)
+        if direction > 0:
+            init_extreme = max(float(current_price or 0.0), float(fill_price or 0.0))
+        else:
+            c_px = float(current_price or 0.0)
+            f_px = float(fill_price or 0.0)
+            init_extreme = min(c_px, f_px) if (c_px > 0 and f_px > 0) else (f_px or c_px)
         self.cycles.set_trailing_mode(
             strategy_name=strategy_name,
             target_price=target_price,
             base_price=effective_base,
             reason=exit_reason,
-            date_str=date_str
+            date_str=date_str,
+            initial_extreme=init_extreme,
+            trailing_atr=atr_exec
         )
 
         # 4) 엑셀 및 구글 시트 기록 (SELL_CLEAR_PARTIAL → close_all=False, 차트 손익 합산)
@@ -591,7 +627,7 @@ class Trader:
         execution_logs.append(msg)
 
         # 6) 텔레그램 단독 알림 발송
-        tf_tag = str(TIMEFRAME_4H).upper()
+        stage2_rule_txt = self._stage2_rule_label(strategy_name, effective_base)
         pnl_type = "익절" if pnl_usd > 0 else ("손절" if pnl_usd < 0 else "본탈")
         pnl_emoji = "🎉" if pnl_usd > 0 else ("⚪" if pnl_usd == 0 else "⚠️")
         kst_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S KST')
@@ -604,7 +640,7 @@ class Trader:
             f"• <b>1단계 {exit_pct_str} 체결:</b> {filled:,.4f} Qty @ ${fill_price:,.2f} (수수료 ${result.fee:,.4f})\n"
             f"• <b>확정 손익({exit_pct_str}):</b> <b>{pnl_usd:+,.2f} USD ({pnl_pct:+.2f}%)</b>\n"
             f"• <b>잔여 포지션({remain_pct_str}):</b> {rem_qty:,.4f} Qty (평단 ${avg_price:,.2f})\n"
-            f"• <b>2단계 매도 기준:</b> {tf_tag} 5MA(이격 {STAGE2_MA_BUFFER_PCT*100:g}%) 이탈 또는 최저보존선(${effective_base:,.2f}) 이탈 시 잔량 청산\n"
+            f"• <b>2단계 매도 기준:</b> {self._escape(stage2_rule_txt)}\n"
             f"• <b>계좌 잔고:</b> ${self.last_total_balance:,.2f} (1.0 Unit: ${unit_base:,.2f})"
         )
         self.notifier.send_message(half_notif)
@@ -627,15 +663,19 @@ class Trader:
         date_str: str,
         execution_logs: List[str],
         current_price: float = 0.0,
-        base_price: float = 0.0
+        base_price: float = 0.0,
+        atr_exec: float = 0.0
     ):
         """
         트레일링 감시 중 일봉 재평가 처리:
+        - 일봉 ATR(atr_exec)이 유효하면 최신 시장 변동성으로 갱신
         - ENTER_STAGE2 신규 1차 목표가(target_price)가 기존 보존선보다 유리할 때만 보존선 갱신 (롱 상향 / 숏 하향)
-        - IMMEDIATE_EXIT / NONE / 불리한 목표가는 무시 (보존선 유지, 청산은 4H 감시가 담당)
+        - IMMEDIATE_EXIT / NONE / 불리한 목표가는 무시 (보존선 유지, 청산은 2단계 감시가 담당)
         """
         cfg = SIDE_CFG[strategy_name]
         label = cfg["label"]
+        if atr_exec and atr_exec > 0:
+            self.cycles.update_trailing_atr(strategy_name, atr_exec)
         if not (exit_met and action == "ENTER_STAGE2" and target_price > 0):
             logger.info(f"[Trader] [{strategy_name}] {label} 트레일링 감시 중 - 일봉 재평가 결과 무시 ({action}: {exit_reason})")
             return
@@ -863,7 +903,7 @@ class Trader:
         total_qty = float(state.get("total_qty", 0.0))
 
         if state.get("trailing_mode", False):
-            tf_tag = str(TIMEFRAME_4H).upper()
+            s2_tag = self._stage2_short_tag()
             eval_data = self.last_eval.get(strategy_name, {})
             if eval_data.get("stage1_half_cleared"):
                 exit_pct_str = eval_data.get("stage1_exit_pct_str", f"{STAGE1_PARTIAL_EXIT_PCT:g}%")
@@ -876,17 +916,17 @@ class Trader:
                 action_title = f"[1단계 {exit_pct_str} 익절 완료] ({pnl_pct:+.2f}%) → 잔여 {remain_pct_str} 2단계 감시"
                 action_detail = (
                     f"{exit_pct_str}({half_qty:,.4f} Qty, {pnl_usd:+,.2f} USD) 확정 익절 후 "
-                    f"잔여 {remain_pct_str}({total_qty:,.4f} Qty) {tf_tag} 5MA 감시 (최저보존선 ${base_p:,.2f})"
+                    f"잔여 {remain_pct_str}({total_qty:,.4f} Qty) {s2_tag} 감시 (최저보존선 ${base_p:,.2f})"
                 )
             elif eval_data.get("stage1_entered_today"):
                 reason = "금일 1단계 목표 도달로 2단계 감시 돌입 (신규 진입 스킵)"
                 base_p = eval_data.get("trailing_base_price", state.get("trailing_base_price", 0.0))
                 action_title = "1단계 목표 도달 → 2단계 트레일링 감시 돌입"
-                action_detail = f"기존 포지션({total_qty:,.4f} Qty) {tf_tag} 5MA 감시 전환 (최저보존선 ${base_p:,.2f})"
+                action_detail = f"기존 포지션({total_qty:,.4f} Qty) {s2_tag} 감시 전환 (최저보존선 ${base_p:,.2f})"
             else:
                 reason = "2단계 트레일링 감시 진행 중 (신규 진입 스킵)"
                 action_title = "트레일링 감시 중 (매매 없음)"
-                action_detail = f"{tf_tag} 5MA 2단계 매도 감시 유지"
+                action_detail = f"{s2_tag} 2단계 매도 감시 유지"
             logger.info(f"[Trader] [{strategy_name}] {reason}")
             self._set_eval(
                 strategy_name, False, "TRAILING_ACTIVE", reason, f"🟡 {action_title}",
@@ -1195,14 +1235,29 @@ class Trader:
                 continue
 
             try:
+                act_ts = int(state.get("trailing_activated_ts", 0) or 0)
+                h_since, l_since = IndicatorCalculator.get_extremes_since(
+                    df_4h, since_ts=act_ts, current_price=current_price
+                )
+                cand_ext = h_since if cfg["direction"] > 0 else l_since
+                _, _, updated_ext = self.cycles.update_trailing_extreme(name, cand_ext)
+                trailing_atr = float(state.get("trailing_atr", 0.0) or 0.0)
+
                 exit_met, reason_2 = self.strategies[name].check_stage2_exit_signal(
                     current_price=current_price,
                     indicators_4h=indicators_4h,
                     trailing_base_price=state.get("trailing_base_price", 0.0),
                     buffer_pct=PRESERVATION_BUFFER_PCT,
-                    trailing_activated_ts=int(state.get("trailing_activated_ts", 0) or 0),
+                    trailing_activated_ts=act_ts,
                     signal_mode=STAGE2_SIGNAL_MODE,
-                    ma_buffer_pct=STAGE2_MA_BUFFER_PCT
+                    ma_buffer_pct=STAGE2_MA_BUFFER_PCT,
+                    exit_mode=STAGE2_EXIT_MODE,
+                    trailing_extreme=updated_ext,
+                    trailing_atr=trailing_atr,
+                    atr_multiplier=STAGE2_ATR_MULTIPLIER,
+                    atr_min_pct=STAGE2_ATR_MIN_PCT,
+                    atr_max_pct=STAGE2_ATR_MAX_PCT,
+                    fallback_trail_pct=STAGE2_FALLBACK_TRAIL_PCT
                 )
                 if not exit_met:
                     logger.info(f"[Trader 4H] [{name}] {label} 2단계 유지: {reason_2}")
