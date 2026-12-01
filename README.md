@@ -68,10 +68,10 @@
      * **60일선 상승 중:** Target = $SMA_5 \times 1.02$ 이상 다다를 때 $\rightarrow$ **2단계 감시 모드 돌입** (`trailing_mode = True`, 보존선 설정)
      * **60일선 하락 & 완만한 하락 ($\text{낙폭률} > -30\%$):** 현재가가 Target = $SMA_5 \times 0.99$ 이상으로 회복할 때 $\rightarrow$ **즉시 시장가 전량 청산 (반등 시 빠른 본탈)**
      * **60일선 하락 & 과낙폭 ($\text{낙폭률} \le -30\%$):** Target = $SMA_5 \times 1.03$ 이상 다다를 때 $\rightarrow$ **2단계 감시 모드 돌입** (과낙폭 반등 추세 감시)
-   * **2단계 5분 주기 감시 (Crontab `*/5 * * * *`):**
-     * **추세 꺾임:** 트레일링 돌입 이후 마감된 **4시간봉 완성봉 종가** $<$ 완성봉 $5MA$ **OR**
-     * **이익 방어:** 실시간 현재가 $\le$ 최소 이익 보존선 하회 시 $\rightarrow$ **롱 전량 익절 청산!**
-     * **보존선 래칫:** 감시 중 일봉 재평가 목표가가 더 높으면 보존선을 상향 (하향 없음)
+   * **2단계 5분 주기 감시 (Crontab `3-59/5 * * * *`, `STAGE2_EXIT_MODE=atr_trailing` 기본):**
+     * **ATR 고점 트레일링:** 실시간 현재가 $\le$ 2단계 최고가(`trailing_extreme`) $-$ $\text{clamp}(\text{일봉 } ATR_{14} \times 1.0,\; 3\%,\; 12\%)$ **OR**
+     * **이익 방어:** 실시간 현재가 $\le$ 최소 이익 보존선(`trailing_base_price × 0.998`) 하회 시 $\rightarrow$ **롱 잔량 익절 청산!** (`STAGE2_EXIT_MODE=ma_cross` 롤백 시 1H 완성봉 5MA 이탈 사용)
+     * **보존선 래칫:** 감시 중 일봉 재평가 목표가가 더 높으면 보존선을 상향 (하향 없음) 및 일봉 ATR 최신화
 
 ---
 
@@ -85,10 +85,10 @@
    * **60일선 상승 중 (단기 눌림):** Target = $SMA_5 \times 0.98$ 이하 다다를 때 $\rightarrow$ **2단계 감시 모드 돌입** (`trailing_mode = True`, 보존선 설정)
    * **60일선 하락 & 완만한 반등 ($\text{반등폭} < +30\%$):** Target = $SMA_5 \times 1.01$ 이하 다다를 때 $\rightarrow$ **즉시 시장가 전량 청산 (빠른 본탈/약손절)**
    * **60일선 하락 & 과반등 후 깊은 눌림 ($\text{반등폭} \ge +30\%$):** Target = $SMA_5 \times 0.97$ 이하 다다를 때 $\rightarrow$ **2단계 감시 모드 돌입** (눌림 추세 감시)
-   * **2단계 5분 주기 감시 (Crontab `*/5 * * * *`):**
-     * **추세 반등:** 트레일링 돌입 이후 마감된 **4시간봉 완성봉 종가** $>$ 완성봉 $5MA$ **OR**
-     * **이익 방어:** 실시간 현재가 $\ge$ 최소 이익 보존 상한선 상회 시 $\rightarrow$ **숏 전량 익절 청산!**
-     * **보존선 래칫:** 감시 중 일봉 재평가 목표가가 더 낮으면 보존선을 하향 (상향 없음)
+   * **2단계 5분 주기 감시 (Crontab `3-59/5 * * * *`, `STAGE2_EXIT_MODE=atr_trailing` 기본):**
+     * **ATR 저점 트레일링:** 실시간 현재가 $\ge$ 2단계 최저가(`trailing_extreme`) $+$ $\text{clamp}(\text{일봉 } ATR_{14} \times 1.0,\; 3\%,\; 12\%)$ **OR**
+     * **이익 방어:** 실시간 현재가 $\ge$ 최소 이익 보존 상한선(`trailing_base_price × 1.002`) 상회 시 $\rightarrow$ **숏 잔량 익절 청산!** (`STAGE2_EXIT_MODE=ma_cross` 롤백 시 1H 완성봉 5MA 돌파 사용)
+     * **보존선 래칫:** 감시 중 일봉 재평가 목표가가 더 낮으면 보존선을 하향 (상향 없음) 및 일봉 ATR 최신화
 
 
 ---
@@ -173,10 +173,10 @@ python main.py --run-once
 ### 3-1) 데이터 흐름 (신호 = 미국 현물 / 주문·2단계 = Bitget 선물)
 | 구분 | 소스 |
 |---|---|
-| 일봉 신호 (시가·종가·SMA5·SMA60·캔들 등락률·전일비·낙폭/반등) | 미국 SOXL 현물 일봉 (`LS_API_Helper_US_new.GetOhlcv(source="yf_auto")`) + LS 현재가 |
+| 일봉 신호 (시가·종가·SMA5·SMA60·ATR14·캔들 등락률·전일비·낙폭/반등) | 미국 SOXL 현물 일봉 (`LS_API_Helper_US_new.GetOhlcv(source="yf_auto")`) + LS 현재가 |
 | 판정 봉 | 15:5x ET 조회 시 당일 진행 봉(`iloc[-1]`), 종가는 LS 현재가로 치환 / `candle_date` = ET 거래일(`YYYY-MM-DD`) |
 | 주문 수량·기준가·최소 주문금액·평가손익 | Bitget 선물 현재가 (`bitget_client.fetch_last_price`) |
-| 2단계 1시간봉 5MA 감시·포지션 대조 | Bitget 선물 (변경 없음) |
+| 2단계 ATR 고점/저점 트레일링 감시·포지션 대조 | Bitget 선물 (일봉 ATR·보존선은 평가 시점 베이시스로 환산) |
 
 * 실전 모드에서 LS 일봉 수집 실패 시 Bitget으로 자동 대체하지 않고 중단 + 경보합니다 (신호 소스가 섞이면 SMA 기준이 바뀜).
 * 당일 봉 날짜가 오늘(ET)이 아니면 휴장/데이터 지연으로 보고 평가를 건너뜁니다 (텔레그램 경고 1회).
@@ -984,3 +984,18 @@ tail -f /home/ubuntu/bitget_v3_switch/logs/trading.log
 - **검증 결과**:
   - 로컬 정적 검증: `python -m py_compile main.py manager/cycle_manager.py sheets_logger.py` 오류 0건 통과
   - AWS EC2 실서버(`/var/autobot/bitget_v3_switch/`) 배포 및 검증: 기존 파일 백업(`backups/pre_sheets_flush_20261201.tgz`), `main.py`·`manager/cycle_manager.py`·`sheets_logger.py` SCP 업로드, MD5 로컬과 일치(`6a668d1b5aeeb83bb8744268e331f3ab` / `7f6309ff8445210f5ab2da5f89503844` / `647976bf69533fab3a451af9a4b39a6b`), 원격 `py_compile` 통과, `3-59/5` 크론 모드라 별도 프로세스 재기동 불필요 및 최근 `cron.log`(`2026-12-01 08:38:03 KST` 틱) 정상 확인
+
+
+## [2026-12-01 09:56] 업데이트 이력 (Commit ID: f60533b)
+- **수정 내용**:
+  - **2단계 청산 기준 개편 — `1H 5MA` → `ATR 고점(저점) 트레일링 + 최소 이익 보존선` (`.plan/2026-12-01_0900_atr_trailing_stage2_plan.md` /apply)**:
+    - 배경: SOXL 2년치 실제 1시간봉(12,121개) 분석 결과 기존 `1H 5MA(-0.4%)` 방식은 2단계 진입 건의 `41.5%(27/65건)`가 2시간 이내(중앙 보유 `2.0h`) 일중 노이즈에 조기 청산되던 문제 확인 (`2026-12-01 06:03 KST` 5분 만의 잔량 조기 청산 사례 발생). 시간 지연 없이 순수 가격·변동성 구조만으로 노이즈를 견디도록 개편(2년 시뮬레이션 중앙 보유 `26.0h`, 2시간 내 조기청산 `9.4%`, 총손익 1위)
+    - `config.py`, `.env.example`: `STAGE2_EXIT_MODE`(`atr_trailing` 기본 / `ma_cross` 기존 1H 5MA 롤백용), `STAGE2_ATR_PERIOD=14`, `STAGE2_ATR_MULTIPLIER=1.0`, 상·하한 클램프 `STAGE2_ATR_MIN_PCT=0.03`(`3%`) ~ `STAGE2_ATR_MAX_PCT=0.12`(`12%`, 급락 직후 달러 ATR 과대 왜곡 방지), 레거시 폴백 `STAGE2_FALLBACK_TRAIL_PCT=0.06`(`6%`) 추가
+    - `strategy/indicator.py`: `IndicatorCalculator.calculate()`에 일봉 `atr`·`atr_pct` 산출 추가, `IndicatorCalculator.get_extremes_since()` 신설로 2단계 돌입 시각(`since_ts`) 이후 시작된 인트라데이 캔들의 최고가/최저가만 정확히 추출(돌입 이전 고가/저가 혼입 차단)
+    - `manager/cycle_manager.py`, `state.example.json`: 전략 상태 및 구글 시트 `_SYNC_FIELDS`에 `trailing_extreme`·`trailing_atr` 추가, `set_trailing_mode()` 확장, 신고가/신저가 경신 시에만 저장·동기화하는 `update_trailing_extreme()` 및 일봉 변동성 갱신용 `update_trailing_atr()` 구현
+    - `strategy/strategy_a_long.py`, `strategy/strategy_b_short.py`: 롱 `max(최소보존선, 최고가 - 유효ATR폭)` 이하 / 숏 `min(최소보존선, 최저가 + 유효ATR폭)` 이상 도달 시 청산하도록 개편하고 ATR 트레일링 청산과 보존선 방어 청산 사유를 명확히 분리 표기
+    - `manager/trader.py`, `main.py`, `README.md`: 현물 일봉 ATR의 Bitget 선물 스케일 환산(`atr_exec`) 및 일봉 재평가 최신화, 5분 주기 극값 추적 연동, 텔레그램 알림/보고서 문구 및 대시보드 `daily_indicators`(`atr14`, `atr14_pct`, `stage2_exit_mode`) 동기화
+- **검증 결과**:
+  - 로컬 정적 검증: `python -m py_compile config.py strategy/indicator.py strategy/strategy_a_long.py strategy/strategy_b_short.py manager/cycle_manager.py manager/trader.py main.py` 오류 0건 통과
+  - 단위 시나리오 5건 전체 통과: ① `2026-12-01` 실전 사례(`$39.23`) 조기청산 방지(`False`) 확인, ② 돌입 이전 봉 고가 무시 및 `$45.00` 고점 래칫 후 ATR 트레일링 익절(`True`) 확인, ③ 반등 실패 시 최소 보존선(`$37.90`) 방어 청산 확인, ④ 숏 대칭 저점 트레일링 확인, ⑤ `ma_cross` 롤백 및 레거시 `state.json` 폴백 동작 확인
+  - AWS EC2 실서버(`/var/autobot/bitget_v3_switch/`) 배포 및 원격 검증: 기존 파일 백업(`backups/pre_atr_stage2_20261201.tgz`), 9개 파일 SCP 업로드 및 MD5 로컬과 100% 일치, 원격 venv `py_compile` 통과(`REMOTE_PY_COMPILE_OK`) 및 `atr_trailing` 판정 출력 확인, `3-59/5` 크론 모드 동작 중(`logs/cron.log` `2026-12-01 09:53:03 KST` 틱 정상, 현재 양 전략 `trailing_mode=false`)으로 별도 데몬 재기동 불필요 확인
