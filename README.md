@@ -999,3 +999,12 @@ tail -f /home/ubuntu/bitget_v3_switch/logs/trading.log
   - 로컬 정적 검증: `python -m py_compile config.py strategy/indicator.py strategy/strategy_a_long.py strategy/strategy_b_short.py manager/cycle_manager.py manager/trader.py main.py` 오류 0건 통과
   - 단위 시나리오 5건 전체 통과: ① `2026-12-01` 실전 사례(`$39.23`) 조기청산 방지(`False`) 확인, ② 돌입 이전 봉 고가 무시 및 `$45.00` 고점 래칫 후 ATR 트레일링 익절(`True`) 확인, ③ 반등 실패 시 최소 보존선(`$37.90`) 방어 청산 확인, ④ 숏 대칭 저점 트레일링 확인, ⑤ `ma_cross` 롤백 및 레거시 `state.json` 폴백 동작 확인
   - AWS EC2 실서버(`/var/autobot/bitget_v3_switch/`) 배포 및 원격 검증: 기존 파일 백업(`backups/pre_atr_stage2_20261201.tgz`), 9개 파일 SCP 업로드 및 MD5 로컬과 100% 일치, 원격 venv `py_compile` 통과(`REMOTE_PY_COMPILE_OK`) 및 `atr_trailing` 판정 출력 확인, `3-59/5` 크론 모드 동작 중(`logs/cron.log` `2026-12-01 09:53:03 KST` 틱 정상, 현재 양 전략 `trailing_mode=false`)으로 별도 데몬 재기동 불필요 확인
+
+
+## [2026-12-15 09:01] 업데이트 이력 (Commit ID: dec448a)
+- **수정 내용**:
+  - **LS 공통 앱키 봇별 실행 시각 분리 가이드 최신화 (`README.md`)**:
+    - 섹션 6.3-1 `LS 설정 파일 링크` 내 토큰 동시 재발급 방지를 위한 봇별 실행 시각 안내를 `(떨사오팔 15:51 / 장기투자 15:52 / v3-switch 15:55 또는 15:58)` → `(장기투자 15:54 / 떨사오팔 15:56 / v3-switch 15:58)`로 갱신
+- **검증 결과**:
+  - `git diff` 변경 내용 및 마크다운 문법 확인 완료
+  - 파이썬 런타임 코드 변경 없음 → AWS EC2 실서버 코드 배포·프로세스 재기동 생략
