@@ -245,7 +245,7 @@ chmod 600 /home/ec2-user/myLS_StockInfo.yaml
 ```
 * 로컬의 `myLS_StockInfo.yaml`·`ls_real_token.json`은 서버로 업로드하지 않습니다 (링크 덮어쓰기 방지, `.gitignore` 등록됨).
 * 크론은 yaml을 읽을 수 있는 `ec2-user` crontab에 등록합니다.
-* 같은 앱키를 쓰는 봇과 토큰 동시 재발급을 피하도록 실행 시각을 분리합니다 (떨사오팔 15:51 / 장기투자 15:52 / v3-switch 15:55 또는 15:58).
+* 같은 앱키를 쓰는 봇과 토큰 동시 재발급을 피하도록 실행 시각을 분리합니다 (장기투자 15:54 / 떨사오팔 15:56 / v3-switch 15:58).
 
 배포 전 점검:
 ```bash
